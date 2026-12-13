@@ -492,11 +492,11 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1797138453,
-        "narHash": "sha256-dj49C10e1npimg8VezAjhuC72d96ZL6M8PfLVU2ucwQ=",
+        "lastModified": 1797181576,
+        "narHash": "sha256-IDTtdBs3ZaKeJwU4iAMxOYa8go3KR4XBkhGGimvskEw=",
         "ref": "refs/heads/feat/intel-ticker-coverage",
-        "rev": "36089bbe3eb6f8cae50631159ab2a9e71ec625d4",
-        "revCount": 702,
+        "rev": "bb6041d5ad1992daea0011ca543b40630f985351",
+        "revCount": 703,
         "type": "git",
         "url": "file:///mnt/data/swagwatch-engine"
       },
