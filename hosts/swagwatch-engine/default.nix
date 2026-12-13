@@ -19,7 +19,6 @@
     ../../services/homelab-health.nix
     ../../services/watchtower.nix
     # ../../services/weaver.nix
-    ../../services/uriel.nix
     ../../services/forge.nix
   ];
 
@@ -523,52 +522,9 @@ extraSetFlags = [ "--ssh" ];
 #    enableLeadgen = true;
 #  };
 
-  # Uriel is the 24/7 agent. Ciel (pi SDK daemon) was designed to replace it
-  # but never got deployed; it was dropped from this config entirely.
-  services.uriel = {
-    enable = true;
-    envFile = "/persist/etc/secrets/uriel.env";
-    soulFile = "/persist/etc/secrets/soul.md";
-    # The production host is CPU-only, so use the configured NVIDIA NIM
-    # credentials for both fast cognition and semantic memory.
-    sys1Stub = false;
-    extraEnv = {
-      SYS1_BACKEND = "nvidia";
-      EMBEDDING_PROVIDER = "nvidia";
-      NVIDIA_EMBED_MODEL = "nvidia/nv-embedqa-e5-v5";
-      SEARXNG_URL = "http://127.0.0.1:8888";
-      NIM_MAX_TOKENS = "4096";
-      NIM_MODEL_LIGHT = "nvidia/nvidia-nemotron-nano-9b-v2";
-      NIM_REQUEST_TIMEOUT_SECS = "90";
-    };
-  };
-
-  # Private, no-key metasearch broker for Uriel. It is deliberately bound to
-  # loopback and is not exposed through the firewall; Uriel's OpenShell
-  # execution sandbox remains network-denied.
-  services.searx = {
-    enable = true;
-    openFirewall = false;
-    settings = {
-      server = {
-        bind_address = "127.0.0.1";
-        port = 8888;
-        secret_key = "uriel-loopback-search-no-browser-sessions";
-      };
-      search = {
-        safe_search = 1;
-        autocomplete = "";
-        formats = [
-          "html"
-          "json"
-        ];
-      };
-    };
-  };
-
-  services.openshell = {
-    enable = true;
-  };
+  # Uriel (and its searx broker + OpenShell sandbox) removed 2026-12-13.
+  # Both of its NIM models were retired upstream, so it had no working
+  # cognition; Ariel (the module-owned hermes-agent) is the 24/7 agent.
 
   services.homelabHealth = {
     enable = true;
@@ -578,7 +534,6 @@ extraSetFlags = [ "--ssh" ];
       "http://127.0.0.1:81"
       "http://127.0.0.1:8000"
       "http://127.0.0.1:8081"
-      "http://127.0.0.1:8082"
       "http://127.0.0.1:3000"
       "http://127.0.0.1:4533"
       "http://127.0.0.1:5000"
@@ -648,12 +603,6 @@ extraSetFlags = [ "--ssh" ];
 #        group = "weaver";
 #        mode = "0750";
 #      }
-      {
-        directory = "/var/lib/uriel";
-        user = "uriel";
-        group = "uriel";
-        mode = "0755";
-      }
       "/home/user/"
       "/persist/cache"
     ];

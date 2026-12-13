@@ -21,10 +21,6 @@
     # Revision-exact local mirrors keep host rebuilds independent of interactive
     # GitLab SSH credentials. Directory suffixes identify the mirrored commits.
     watchtower.url = "path:/mnt/data/vendor/watchtower-464fb957";
-    uriel = {
-      url = "path:/mnt/data/vendor/uriel-8834final";
-      flake = true;
-    };
   };
 
   outputs =
@@ -62,13 +58,11 @@
             swagwatch-social-api = inputs.swagwatch-social-api;
             forge = inputs.forge;
             watchtower = inputs.watchtower;
-            uriel = inputs.uriel;
             inherit openshell-pkg;
           };
           modules = [
             ./modules/common/base.nix
             ./hosts/swagwatch-engine/default.nix
-            ./modules/common/openshell.nix
             inputs.disko.nixosModules.disko
             inputs.impermanence.nixosModules.impermanence
           ];
