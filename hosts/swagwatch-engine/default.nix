@@ -10,7 +10,6 @@
     ./disko.nix
     ../../services/cloudflared.nix
     ../../services/remote-engine.nix
-    ../../services/animus.nix
     ../../services/headless-solver.nix
     ../../services/qdrant.nix
     ../../services/redis.nix
@@ -66,7 +65,6 @@
       ];
     }
   ];
-  nixpkgs.config.permittedInsecurePackages = [ "minio-2025-10-15T17-29-55Z" ];
   nix.settings.auto-optimise-store = true;
   nix.settings.substituters = [
     "https://cache.numtide.com"
@@ -95,9 +93,10 @@
     enable = true;
     memoryPercent = 50;
   };
-  swapDevices = [
-    { device = "/dev/zvol/zroot/swap"; }
-  ];
+  # Disk swap is declared in disko-os.nix (GPT partition "swap") and disko
+  # generates the swapDevices entry for it. Never put swap on a zvol: Linux
+  # swap on ZFS deadlocks under direct reclaim and stalls fsync().
+  # (The old `/dev/zvol/zroot/swap` entry was never created by disko.)
 
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = true;
@@ -137,6 +136,9 @@
   boot.initrd.luks.devices."crypted_data" = {
     keyFile = lib.mkForce "/data_drive.key";
     keyFileSize = lib.mkForce 2048;
+    # Pin to the 4 TB drive's stable by-id path. disko addresses partitions by
+    # GPT label, and this drive predates the labels in the current config.
+    device = lib.mkForce "/dev/disk/by-id/ata-ST4000VN006-3CW104_ZW6365MF-part1";
   };
 
   boot.initrd.systemd.services.rollback = {
@@ -168,7 +170,6 @@
     };
   };
 
-  boot.initrd.systemd.enable = true;
 
   services.tailscale.enable = true;
 
@@ -183,22 +184,15 @@
     };
   };
 
-  services.journald.extraConfig = ''
-    SystemMaxUse=500M
-  '';
+  services.journald.settings.Journal.SystemMaxUse = "500M";
 
   services.postgresql = {
     enable = true;
     package = pkgs.postgresql_18;
     ensureDatabases = [
-      "animus"
       "swagwatch"
     ];
     ensureUsers = [
-      {
-        name = "animus";
-        ensureDBOwnership = true;
-      }
       {
         name = "swagwatch";
         ensureDBOwnership = true;
@@ -325,152 +319,25 @@
     };
   };
 
-  services.minio = {
-    enable = true;
-    dataDir = [ "/var/lib/minio/data" ];
-    rootCredentialsFile = "/persist/etc/secrets/animus-minio-credentials";
-  };
 
   systemd.tmpfiles.rules = [
-    "d /persist/var/lib/minio        0750 minio minio -"
     "d /var/lib/hermes/workspace 0755 hermes hermes -"
     "d /var/lib/hermes/workspace/server-nixos-config 0755 hermes hermes -"
     "d /var/lib/hermes/workspace 0755 hermes hermes -"
     "d /var/lib/hermes/workspace/server-nixos-config 0755 hermes hermes -"
-    "d /persist/var/lib/minio/data   0750 minio minio -"
-    "d /persist/var/lib/minio/config 0750 minio minio -"
-    "d /persist/var/lib/minio/certs  0750 minio minio -"
     "d /var/lib/hermes/reports 0750 hermes hermes - -"
     "d /var/lib/homelab-health 0750 root hermes - -"
     "d /var/lib/honcho        0755 user users - -"
     "d /var/lib/honcho/source 0755 user users - -"
   ];
 
-  systemd.services.minio = {
-    requires = [ "var-lib-minio.mount" ];
-    after = [ "var-lib-minio.mount" ];
-  };
-
-  services.animus = {
-    enable = true;
-    envFile = /persist/etc/secrets/animus.env;
-  };
-
   services.hermes = {
-    enable = true;  # disabled in favor of per-profile gateway units below
+    enable = true;
     manageUser = false;
     user = "user";
     group = "users";
     stateDir = "/home/user";
     envFile = "/persist/etc/secrets/hermes.env";
-  };
-
-  # --- Hermes Agent gateways ---
-systemd.services.hermes-gateway = {
-  description = "Hermes Agent gateway — Ariel (default) profile";
-  wantedBy = [ "multi-user.target" ];
-  after = [
-    "network-online.target"
-    "hermes-init-config.service"
-  ];
-  wants = [ "network-online.target" ];
-  requires = [ "hermes-init-config.service" ];
-
-  environment = {
-    HOME = "/home/user";
-    HERMES_HOME = "/home/user/.hermes";
-  };
-
-  serviceConfig = {
-    Type = "simple";
-    User = "user";
-    Group = "users";
-    WorkingDirectory = "/home/user";
-    EnvironmentFile = [ "-/persist/etc/secrets/hermes.env" ];
-    ExecStart = "/run/current-system/sw/bin/hermes gateway run --replace";
-    Restart = "on-failure";
-    RestartSec = "15s";
-    StartLimitIntervalSec = 300;
-    StartLimitBurst = 5;
-  };
-};
-
-  systemd.services.hermes-midas-gateway = {
-    description = "Hermes Agent gateway — Midas profile";
-    wantedBy = [ "multi-user.target" ];
-    after = [
-      "network-online.target"
-      "openshell-gateway.service"
-      "openshell-sandbox-setup.service"
-    ];
-    wants = [
-      "network-online.target"
-      "openshell-gateway.service"
-    ];
-    environment = {
-      HOME = "/home/user";
-      HERMES_HOME = "/home/user/.hermes";
-      HERMES_PROFILE = "midas";
-    };
-    path = [
-      pkgs.openssh
-      pkgs.docker
-    ];
-    serviceConfig = {
-      Type = "simple";
-      User = "user";
-      Group = "users";
-      WorkingDirectory = "/home/user";
-      EnvironmentFile = [ "-/persist/etc/secrets/midas.env" ];
-      ExecStart = "/run/current-system/sw/bin/hermes -p midas gateway run --replace";
-      Restart = "on-failure";
-      RestartSec = "15s";
-      TimeoutStopSec = "240s";
-      StartLimitIntervalSec = 300;
-      StartLimitBurst = 5;
-    };
-  };
-
-  systemd.services.hermes-musa-gateway = {
-    description = "Hermes Agent gateway — Musa profile";
-    wantedBy = [ "multi-user.target" ];
-    after = [
-      "network-online.target"
-      "openshell-gateway.service"
-      "openshell-sandbox-setup.service"
-    ];
-    wants = [
-      "network-online.target"
-      "openshell-gateway.service"
-    ];
-    environment = {
-      HOME = "/home/user";
-      HERMES_HOME = "/home/user/.hermes";
-      HERMES_PROFILE = "musa";
-      TERMINAL_ENV = "ssh";
-      TERMINAL_CWD = "/sandbox";
-      TERMINAL_SSH_HOST = "musa-openshell-sandbox";
-      TERMINAL_SSH_USER = "sandbox";
-      TERMINAL_SSH_PORT = "22";
-      TERMINAL_SSH_KEY = "/home/user/.hermes/profiles/musa/ssh/id_ed25519_openshell";
-    };
-    path = [
-      pkgs.openssh
-      pkgs.docker
-    ];
-    serviceConfig = {
-      Type = "simple";
-      User = "user";
-      Group = "users";
-      WorkingDirectory = "/home/user";
-      EnvironmentFile = [ "-/persist/etc/secrets/musa.env" ];
-      ExecStart = "/run/current-system/sw/bin/hermes -p musa gateway run --replace";
-      Restart = "on-failure";
-      RestartSec = "15s";
-      TimeoutStopSec = "240s";
-      StartLimitIntervalSec = 300;
-      StartLimitBurst = 5;
-    };
   };
 
   # --- Honcho Memory Server ---
@@ -572,20 +439,20 @@ systemd.services.hermes-gateway = {
 
   services.watchtower = {
     enable = true;
-    envFile = /persist/etc/secrets/watchtower.env;
+    envFile = "/persist/etc/secrets/watchtower.env";
   };
 
 #  services.weaver = {
 #    enable = false;
-#    envFile = /persist/etc/secrets/weaver.env;
+#    envFile = "/persist/etc/secrets/weaver.env";
 #    enableIntelligence = true;
 #    enableLeadgen = true;
 #  };
 
   services.uriel = {
     enable = true;
-    envFile = /persist/etc/secrets/uriel.env;
-    soulFile = /persist/etc/secrets/soul.md;
+    envFile = "/persist/etc/secrets/uriel.env";
+    soulFile = "/persist/etc/secrets/soul.md";
     sys1Stub = false;
   };
 
@@ -645,7 +512,6 @@ systemd.services.hermes-gateway = {
       "/var/lib/systemd/coredump"
       "/var/lib/tailscale"
       "/var/lib/postgresql"
-      "/var/lib/minio"
       {
         directory = "/var/lib/qdrant";
         user = "qdrant";
@@ -658,7 +524,6 @@ systemd.services.hermes-gateway = {
         group = "redis";
         mode = "0700";
       }
-      "/var/lib/animus"
 #      {
 #        directory = "/var/lib/watchtower";
 #        user = "watchtower";

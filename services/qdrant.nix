@@ -10,7 +10,7 @@
       storage = {
         # Keep the HNSW navigation graph in DDR3 RAM for fast vector search
         hnsw_index.on_disk = false;
-        # Throttle optimization to 1 thread so scraper/animus have CPU headroom
+        # Throttle optimization to 1 thread so scraper has CPU headroom
         performance.max_optimization_threads = 1;
       };
     };

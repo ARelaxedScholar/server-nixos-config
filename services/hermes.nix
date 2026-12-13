@@ -273,8 +273,9 @@ EOF
 
     systemd.services.hermes-memory-setup = {
       description = "Configure Hermes memory provider";
-      requiredBy = [ "hermes-init-config.service" ];
-      before = [ "hermes-init-config.service" ];
+      requiredBy = [ "hermes-agent.service" ];
+      after = [ "hermes-init-config.service" ];
+      before = [ "hermes-agent.service" ];
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
@@ -285,10 +286,9 @@ EOF
         export HERMES_HOME
         mkdir -p "$HERMES_HOME"
         if [ "${if cfg.memoryProvider != null then cfg.memoryProvider else ""}" = "honcho" ]; then
-          cat > "$HERMES_HOME/config.yaml" <<EOF
-memory:
-  provider: honcho
-EOF
+          # Merge into the existing config instead of overwriting it: init-config
+          # has already created config.yaml (model, providers, toolsets).
+          ${hermesPkg}/bin/hermes config set memory.provider honcho
         fi
       '';
     };

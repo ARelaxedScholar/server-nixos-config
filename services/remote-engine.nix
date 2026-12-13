@@ -22,6 +22,9 @@ in
     environment = {
       SERVER_HOST = "127.0.0.1";
       SERVER_PORT = "3001";
+      AUDIT_WORKER_ENABLED = "true";
+      CATALOG_WALK_SHADOW_ENABLED = "true";
+      HM_MATERIAL_ENRICHMENT_WORKER_ENABLED = "false";
       VAULT_PATH = vaultDir;
       SOLVER_URL = "http://127.0.0.1:8001";
       QDRANT_URL = "http://127.0.0.1:6333";

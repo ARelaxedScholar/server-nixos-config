@@ -114,7 +114,7 @@ in
           "FORGE_LEDGER=${cfg.ledger}"
           "VASTAI_ENV=${cfg.vastaiEnvFile}"
         ];
-        ExecStart = "${cfg.package}/bin/forge reap-orphans --real-vast${lib.optionalString cfg.reaper.dryRun " --dry-run"}";
+        ExecStart = "${cfg.package}/bin/forge reap-orphans${lib.optionalString cfg.reaper.dryRun " --dry-run"}";
         StandardOutput = "journal";
         StandardError = "journal";
         NoNewPrivileges = true;
