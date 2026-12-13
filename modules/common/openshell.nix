@@ -12,8 +12,6 @@ let
   keysDir = "${dataDir}/keys";
   sandboxNames = [
     "uriel"
-    "midas"
-    "musa"
   ];
   persistentRoot = "/persist/openshell";
 
@@ -288,7 +286,7 @@ EOF
           fi
 
           echo "Configuring durable workspace mount and essential identity for $sandbox"
-          docker exec "$container" sh -lc '
+          docker exec "$container" bash -lc '
             set -euo pipefail
             mkdir -p /sandbox/workspace
             chown -R sandbox:sandbox /sandbox/workspace || true
@@ -307,18 +305,17 @@ EOF
           # Restore persistent SSH host key so the key survives container recreation.
           # Without this, every sandbox recreate changes the host key and breaks the
           # Hermes SSH backend (stale entry in /home/user/.ssh/known_hosts).
-          # We read the key via a privileged container with /persist mounted because
-          # the Docker daemon may not have read access to /persist/openshell/*/ssh/.
+          # The lifecycle unit runs as root, so stream persistent keys directly.
+          # Depending on a transient helper image makes host activation contingent
+          # on an external registry even when the sandbox itself is healthy.
           host_key_dir="${persistentRoot}/$sandbox/ssh"
           if [ -f "$host_key_dir/ssh_host_ed25519_key" ] && [ -f "$host_key_dir/ssh_host_ed25519_key.pub" ]; then
-            docker run --rm -v /persist:/persist alpine sh -c \
-              'cat /persist/openshell/'"$sandbox"'/ssh/ssh_host_ed25519_key' \
+            cat "$host_key_dir/ssh_host_ed25519_key" \
               | docker exec -i "$container" bash -lc '
                   cat > /etc/ssh/ssh_host_ed25519_key
                   chmod 600 /etc/ssh/ssh_host_ed25519_key
                 '
-            docker run --rm -v /persist:/persist alpine sh -c \
-              'cat /persist/openshell/'"$sandbox"'/ssh/ssh_host_ed25519_key.pub' \
+            cat "$host_key_dir/ssh_host_ed25519_key.pub" \
               | docker exec -i "$container" bash -lc '
                   cat > /etc/ssh/ssh_host_ed25519_key.pub
                   chmod 644 /etc/ssh/ssh_host_ed25519_key.pub
@@ -430,6 +427,27 @@ EOF
           done
         fi
 
+        # systemd considers the gateway started before its gRPC listener is
+        # necessarily accepting connections.  Provisioning immediately used
+        # to skip the first sandbox, leaving Uriel to create anonymous fallback
+        # containers on every restart.
+        gateway_ready=0
+        for attempt in $(seq 1 60); do
+          if grpcurl -plaintext \
+            -proto "$PROTO_DIR/openshell.proto" \
+            -import-path "$PROTO_DIR" \
+            -d '{}' \
+            "$GATEWAY" openshell.v1.OpenShell/ListSandboxes >/dev/null 2>&1; then
+            gateway_ready=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$gateway_ready" -ne 1 ]; then
+          echo "OpenShell gateway did not become ready within 60 seconds" >&2
+          exit 1
+        fi
+
         for sandbox in $SANDBOXES; do
           SBOX_NAME="$sandbox-sandbox"
 
@@ -526,4 +544,3 @@ EOF
 
   };
 }
-

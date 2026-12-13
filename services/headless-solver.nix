@@ -1,9 +1,27 @@
 { config, lib, pkgs, ... }:
 
 let
+  # Camoufox 0.4.11 can emit page errors without location metadata. Playwright
+  # 1.60 assumes the metadata is always present and crashes its driver while
+  # dispatching the error. Preserve the error while tolerating a missing
+  # location until Camoufox can be upgraded as a separately tested change.
+  patchedPlaywrightDriver = pkgs.playwright-driver.overrideAttrs (oldAttrs: {
+    postInstall = (oldAttrs.postInstall or "") + ''
+      test "$(grep -c 'url: pageError.location.url' "$out/lib/coreBundle.js")" = 2
+      substituteInPlace "$out/lib/coreBundle.js" \
+        --replace-fail 'url: pageError.location.url,' 'url: pageError.location?.url ?? "",' \
+        --replace-fail 'line: pageError.location.lineNumber,' 'line: pageError.location?.lineNumber ?? 0,' \
+        --replace-fail 'column: pageError.location.columnNumber' 'column: pageError.location?.columnNumber ?? 0'
+    '';
+  });
+
   # Override nixpkgs python packages that are too old for scrapling
   pyOverrides = pkgs.python3.override {
     packageOverrides = self: super: {
+      playwright = super.playwright.override {
+        playwright-driver = patchedPlaywrightDriver;
+      };
+
       cssselect = super.cssselect.overridePythonAttrs (_: {
         version = "1.4.0";
         pyproject = true;
@@ -140,7 +158,7 @@ let
         [
           playwright typing-extensions lxml numpy platformdirs
           pysocks pyyaml requests tqdm
-          browserforge language-tags screeninfo ua-parser orjson
+          browserforge language-tags screeninfo ua-parser orjson geoip2
         ];
         doCheck = false;
       };
@@ -193,6 +211,31 @@ in
         "CAMOUFOX_SKIP_UPDATE=1"
         # Tell Patchright/Playwright to look in our persisted cache directory
         "PLAYWRIGHT_BROWSERS_PATH=/persist/cache/camoufox/patchright"
+        "LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath [
+          pkgs.stdenv.cc.cc.lib
+          pkgs.gtk3
+          pkgs.glib
+          pkgs.pango
+          pkgs.cairo
+          pkgs.gdk-pixbuf
+          pkgs.atk
+          pkgs.dbus
+          pkgs.libx11
+          pkgs.libxcomposite
+          pkgs.libxdamage
+          pkgs.libxext
+          pkgs.libxfixes
+          pkgs.libxrandr
+          pkgs.libxrender
+          pkgs.libxcb
+          pkgs.libxcursor
+          pkgs.libxi
+          pkgs.alsa-lib
+          pkgs.freetype
+          pkgs.fontconfig
+          pkgs.nss
+          pkgs.nspr
+        ]}"
       ];
     };
   };

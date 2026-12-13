@@ -10,6 +10,7 @@
     ./disko.nix
     ../../services/cloudflared.nix
     ../../services/remote-engine.nix
+    ../../services/swagwatch-social-api.nix
     ../../services/headless-solver.nix
     ../../services/qdrant.nix
     ../../services/redis.nix
@@ -50,6 +51,14 @@
   ];
   nix.settings.max-jobs = 1;
   nix.settings.cores = 2;
+  # Release compilation shares this host with the customer API. Nix build
+  # workers inherit these limits, keeping deploys from competing at equal
+  # priority with search, discovery, PostgreSQL, Redis, and Qdrant.
+  systemd.services.nix-daemon.serviceConfig = {
+    Nice = 15;
+    CPUWeight = 10;
+    IOWeight = 10;
+  };
   nix.settings.trusted-users = [
     "root"
     "user"
@@ -73,17 +82,11 @@
   nix.settings.trusted-public-keys = [
     "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16Z+Qa2n8ixLSSQ8="
   ];
-  nix.gc = {
-    automatic = true;
-    dates = "weekly";
-    options = "--delete-older-than 14d";
-  };
-
   programs.nh = {
     enable = true;
     clean = {
       enable = true;
-      extraArgs = "--keep 5 --keep-since 14d";
+      extraArgs = "--keep 3";
     };
   };
 
@@ -121,17 +124,6 @@
   networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ 11434 ];
 
   environment.binsh = "${pkgs.bash}/bin/sh";
-
-  environment.etc."ssh/ssh_config.d/musa-openshell-sandbox.conf".text = ''
-    Host musa-openshell-sandbox
-      HostName musa-openshell-sandbox
-      User sandbox
-      ProxyCommand ${pkgs.bash}/bin/bash -c 'container="$(${pkgs.docker}/bin/docker ps --format "{{.Names}}" | ${pkgs.gnugrep}/bin/grep -m1 "^openshell-musa-sandbox-")"; test -n "$container"; exec ${pkgs.docker}/bin/docker exec -i "$container" /usr/sbin/sshd -i -e -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitUserEnvironment=yes'
-      IdentityFile /home/user/.hermes/profiles/musa/ssh/id_ed25519_openshell
-      IdentitiesOnly yes
-      StrictHostKeyChecking accept-new
-      UserKnownHostsFile /home/user/.ssh/known_hosts
-  '';
 
   boot.initrd.luks.devices."crypted_data" = {
     keyFile = lib.mkForce "/data_drive.key";
@@ -171,7 +163,10 @@
   };
 
 
-  services.tailscale.enable = true;
+  services.tailscale = {
+enable = true;
+extraSetFlags = [ "--ssh" ];
+};
 
   services.forge = {
     enable = true;
@@ -191,31 +186,51 @@
     package = pkgs.postgresql_18;
     ensureDatabases = [
       "swagwatch"
+      "swagwatch_social"
     ];
     ensureUsers = [
       {
         name = "swagwatch";
         ensureDBOwnership = true;
       }
+      {
+        name = "swagwatch_social";
+        ensureDBOwnership = true;
+      }
     ];
     settings = {
       io_method = "io_uring";
-      shared_buffers = "4GB";
-      work_mem = "128MB";
+      shared_buffers = "2GB";
+      # work_mem applies per sort/hash node and per connection. A 128 MiB
+      # default can exhaust this 32 GiB host under concurrent API traffic.
+      work_mem = "32MB";
+      maintenance_work_mem = "1GB";
       max_connections = "100";
       autovacuum_naptime = "1min";
       autovacuum_vacuum_scale_factor = "0.05";
       autovacuum_analyze_scale_factor = "0.02";
+      autovacuum_vacuum_cost_limit = "2000";
       random_page_cost = "1.1";
       effective_io_concurrency = "200";
       effective_cache_size = "20GB";
+      checkpoint_timeout = "15min";
+      checkpoint_completion_target = "0.9";
+      max_wal_size = "4GB";
     };
   };
 
   systemd.services.postgresql = {
     requires = [ "var-lib-postgresql.mount" ];
     after = [ "var-lib-postgresql.mount" ];
-    unitConfig.ConditionPathIsMountPoint = "/var/lib/postgresql";
+    unitConfig = {
+      ConditionPathIsMountPoint = "/var/lib/postgresql";
+      # If crash recovery requires a restart, ensure the consumer API is
+      # started once PostgreSQL is healthy instead of leaving it inactive.
+      Upholds = "swagwatch-social-api.service";
+    };
+    # Production crash recovery can legitimately exceed systemd's two-minute
+    # default while replaying WAL and completing the recovery checkpoint.
+    serviceConfig.TimeoutStartSec = "15min";
   };
 
   systemd.services."notify-failure@" = {
@@ -273,39 +288,98 @@
     unitConfig.OnFailure = [ "notify-failure@%p.service" ];
     serviceConfig = {
       Type = "oneshot";
+      # A full reseed can move more than 150 GiB. Keep it strictly
+      # best-effort so backup repair cannot make the customer API unusable.
+      Nice = 15;
+      CPUWeight = 10;
+      IOWeight = 10;
+      IOSchedulingClass = "idle";
       ExecStart = pkgs.writeShellScript "zfs-backup" ''
         set -euo pipefail
+        SOURCE_DATASET="zroot/persist"
+        DEST_DATASET="datapool/backups/persist_mirror"
+        RESEED_DATASET="datapool/backups/persist_mirror_reseed"
+        PREVIOUS_DATASET="datapool/backups/persist_mirror_previous"
+
         ${pkgs.zfs}/bin/zfs list datapool/backups >/dev/null 2>&1 || ${pkgs.zfs}/bin/zfs create datapool/backups
-        ${pkgs.zfs}/bin/zfs receive -A datapool/backups/persist_mirror 2>/dev/null || true
-        ${pkgs.zfs}/bin/zfs list -H -t snapshot -o name -S creation \
-          | grep "datapool/backups/persist_mirror@backup_" \
-          | tail -n +31 \
-          | xargs -n 1 ${pkgs.zfs}/bin/zfs destroy -r 2>/dev/null || true
+
+        # Recover an interrupted dataset swap before attempting another backup.
+        if ! ${pkgs.zfs}/bin/zfs list "$DEST_DATASET" >/dev/null 2>&1 \
+          && ${pkgs.zfs}/bin/zfs list "$PREVIOUS_DATASET" >/dev/null 2>&1; then
+          ${pkgs.zfs}/bin/zfs rename "$PREVIOUS_DATASET" "$DEST_DATASET"
+        fi
+        if ${pkgs.zfs}/bin/zfs list "$DEST_DATASET" >/dev/null 2>&1 \
+          && ${pkgs.zfs}/bin/zfs list "$PREVIOUS_DATASET" >/dev/null 2>&1; then
+          ${pkgs.zfs}/bin/zfs destroy -r "$PREVIOUS_DATASET"
+        fi
+        if ${pkgs.zfs}/bin/zfs list "$RESEED_DATASET" >/dev/null 2>&1; then
+          ${pkgs.zfs}/bin/zfs destroy -r "$RESEED_DATASET"
+        fi
+
+        if ${pkgs.zfs}/bin/zfs list "$DEST_DATASET" >/dev/null 2>&1; then
+          RESUME_TOKEN=$(${pkgs.zfs}/bin/zfs get -H -o value receive_resume_token "$DEST_DATASET")
+          if [ "$RESUME_TOKEN" != "-" ]; then
+            ${pkgs.zfs}/bin/zfs receive -A "$DEST_DATASET"
+          fi
+        fi
+
         TIMESTAMP=$(date +%Y-%m-%d_%H%M%S)
-        SNAP_NAME="zroot/persist@backup_$TIMESTAMP"
+        SNAP_NAME="$SOURCE_DATASET@backup_$TIMESTAMP"
         ${pkgs.zfs}/bin/zfs snapshot "$SNAP_NAME"
         COMMON=""
-        for dest_snap in $(${pkgs.zfs}/bin/zfs list -H -t snapshot -o name -S creation -d1 datapool/backups/persist_mirror 2>/dev/null | cut -d@ -f2); do
-          if ${pkgs.zfs}/bin/zfs list "zroot/persist@$dest_snap" >/dev/null 2>&1; then
-            COMMON="$dest_snap"
-            break
-          fi
-        done
+        if ${pkgs.zfs}/bin/zfs list "$DEST_DATASET" >/dev/null 2>&1; then
+          for dest_snap in $(${pkgs.zfs}/bin/zfs list -H -t snapshot -o name -S creation -d1 "$DEST_DATASET" | cut -d@ -f2); do
+            if ${pkgs.zfs}/bin/zfs list "$SOURCE_DATASET@$dest_snap" >/dev/null 2>&1; then
+              COMMON="$dest_snap"
+              break
+            fi
+          done
+        fi
+
         echo "Starting ZFS replication for $SNAP_NAME (incremental from: ''${COMMON:-none, full send})..."
         if [ -n "$COMMON" ]; then
           ${pkgs.zfs}/bin/zfs send -v -I "@$COMMON" "$SNAP_NAME" | ${pkgs.zfs}/bin/zfs receive -Fuv \
             -o mountpoint=none -o canmount=off \
-            datapool/backups/persist_mirror
+            "$DEST_DATASET"
         else
-          ${pkgs.zfs}/bin/zfs send -v "$SNAP_NAME" | ${pkgs.zfs}/bin/zfs receive -Fuv \
+          ${pkgs.zfs}/bin/zfs send -v "$SNAP_NAME" | ${pkgs.zfs}/bin/zfs receive -uv \
             -o mountpoint=none -o canmount=off \
-            datapool/backups/persist_mirror
+            "$RESEED_DATASET"
+          ${pkgs.zfs}/bin/zfs list "$RESEED_DATASET@''${SNAP_NAME#*@}" >/dev/null
+
+          if ${pkgs.zfs}/bin/zfs list "$DEST_DATASET" >/dev/null 2>&1; then
+            ${pkgs.zfs}/bin/zfs rename "$DEST_DATASET" "$PREVIOUS_DATASET"
+          fi
+          if ! ${pkgs.zfs}/bin/zfs rename "$RESEED_DATASET" "$DEST_DATASET"; then
+            if ${pkgs.zfs}/bin/zfs list "$PREVIOUS_DATASET" >/dev/null 2>&1; then
+              ${pkgs.zfs}/bin/zfs rename "$PREVIOUS_DATASET" "$DEST_DATASET"
+            fi
+            exit 1
+          fi
+          if ${pkgs.zfs}/bin/zfs list "$PREVIOUS_DATASET" >/dev/null 2>&1; then
+            ${pkgs.zfs}/bin/zfs destroy -r "$PREVIOUS_DATASET"
+          fi
         fi
-        ${pkgs.zfs}/bin/zfs list -H -t snapshot -o name -S creation \
-          | grep "zroot/persist@backup_" \
-          | tail -n +3 \
-          | xargs -n 1 ${pkgs.zfs}/bin/zfs destroy 2>/dev/null || true
-        echo "Backup complete. 76k garments secured."
+
+        while read -r old_snapshot; do
+          if [ -n "$old_snapshot" ]; then
+            ${pkgs.zfs}/bin/zfs destroy -r "$old_snapshot"
+          fi
+        done < <(${pkgs.zfs}/bin/zfs list -H -t snapshot -o name -S creation -d1 "$DEST_DATASET" \
+          | tail -n +31)
+
+        # The destination keeps the restore history. The source only needs the
+        # newest common snapshot as the next incremental-send baseline; keeping
+        # another generation pins a full day of database churn on the small
+        # root pool and can exhaust it before the following backup.
+        while read -r old_snapshot; do
+          if [ -n "$old_snapshot" ]; then
+            ${pkgs.zfs}/bin/zfs destroy "$old_snapshot"
+          fi
+        done < <(${pkgs.zfs}/bin/zfs list -H -t snapshot -o name -S creation -d1 "$SOURCE_DATASET" \
+          | tail -n +2)
+
+        echo "Backup complete: $SNAP_NAME replicated to $DEST_DATASET."
       '';
     };
   };
@@ -449,11 +523,47 @@
 #    enableLeadgen = true;
 #  };
 
+  # Uriel is the 24/7 agent. Ciel (pi SDK daemon) was designed to replace it
+  # but never got deployed; it was dropped from this config entirely.
   services.uriel = {
     enable = true;
     envFile = "/persist/etc/secrets/uriel.env";
     soulFile = "/persist/etc/secrets/soul.md";
+    # The production host is CPU-only, so use the configured NVIDIA NIM
+    # credentials for both fast cognition and semantic memory.
     sys1Stub = false;
+    extraEnv = {
+      SYS1_BACKEND = "nvidia";
+      EMBEDDING_PROVIDER = "nvidia";
+      NVIDIA_EMBED_MODEL = "nvidia/nv-embedqa-e5-v5";
+      SEARXNG_URL = "http://127.0.0.1:8888";
+      NIM_MAX_TOKENS = "4096";
+      NIM_MODEL_LIGHT = "nvidia/nvidia-nemotron-nano-9b-v2";
+      NIM_REQUEST_TIMEOUT_SECS = "90";
+    };
+  };
+
+  # Private, no-key metasearch broker for Uriel. It is deliberately bound to
+  # loopback and is not exposed through the firewall; Uriel's OpenShell
+  # execution sandbox remains network-denied.
+  services.searx = {
+    enable = true;
+    openFirewall = false;
+    settings = {
+      server = {
+        bind_address = "127.0.0.1";
+        port = 8888;
+        secret_key = "uriel-loopback-search-no-browser-sessions";
+      };
+      search = {
+        safe_search = 1;
+        autocomplete = "";
+        formats = [
+          "html"
+          "json"
+        ];
+      };
+    };
   };
 
   services.openshell = {
@@ -486,7 +596,9 @@
   };
 
   services.moondream = {
-    enable = true;
+    # Keep the model definition available for a future GPU or separate host,
+    # but do not run CPU-only inference on the production search machine.
+    enable = false;
     modelDir = "/persist/cache/ollama";
   };
 

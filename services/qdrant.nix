@@ -49,9 +49,11 @@
       # Impermanence already provides /var/lib/qdrant; don't let systemd
       # manage (and conflict with) the directory.
       StateDirectory = lib.mkForce "";
-      # Memory guardrails: allow up to 5GB before throttling, hard cap at 6GB
-      MemoryHigh = "5G";
-      MemoryMax = "6G";
+      # Both image and text vectors are customer-facing and remain in RAM.
+      # Avoid reclaiming HNSW/vector pages while the 32 GiB host still has
+      # ample memory. Cold page faults otherwise dominate fresh-query latency.
+      MemoryHigh = "13G";
+      MemoryMax = "15G";
     };
   };
 }
