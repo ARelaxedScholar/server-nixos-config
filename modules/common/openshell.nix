@@ -146,7 +146,10 @@ in
 
       [openshell.drivers.docker]
       default_image     = "ghcr.io/nvidia/openshell-community/sandboxes/base:latest"
-      supervisor_image  = "ghcr.io/nvidia/openshell/supervisor:latest"
+      # Pin the supervisor: upstream `:latest` renamed /openshell-sandbox to
+      # /openshell-supervisor, and gateway 0.0.65 still extracts the old path,
+      # so a mutable tag turns the gateway into a crash loop.
+      supervisor_image  = "ghcr.io/nvidia/openshell/supervisor:0.0.65"
       image_pull_policy = "IfNotPresent"
       sandbox_namespace = "openshell"
       enable_bind_mounts = true
